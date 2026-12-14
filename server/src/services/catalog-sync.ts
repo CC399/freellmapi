@@ -13,9 +13,7 @@ import type { Scheduler } from '../lib/scheduler.js';
 import {
   applyAllModelOverrides,
   refreshModelOverrideBaselines,
-  applyModelOverrides,
   deleteTombstonedCatalogModels,
-  isCatalogModelTombstoned,
   reinstateUpstreamRetiredCatalogModel,
 } from './model-state.js';
 import { ensureAllModelsInProfiles } from './profile-models.js';
@@ -557,7 +555,27 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
   // transaction returns, so they cannot change underneath the loop.
   const newEvidence = catalogBringsNewEvidence(catalog);
 
-  const selectModel = db.prepare('SELECT id, enabled, source FROM models WHERE platform = ? AND model_id = ?');
+  type CatalogCacheRow = {
+    id: number;
+    platform: string;
+    model_id: string;
+    enabled: number;
+    source: string;
+  };
+  const catalogCacheKey = (platform: string, modelId: string): string =>
+    JSON.stringify([platform, modelId]);
+  const rememberCatalogInsert = (
+    cache: Map<string, CatalogCacheRow>,
+    platform: string,
+    modelId: string,
+    id: number | bigint,
+    enabled: number,
+  ): void => {
+    cache.set(catalogCacheKey(platform, modelId), {
+      id: Number(id), platform, model_id: modelId, enabled, source: 'catalog',
+    });
+  };
+
   const updateModel = db.prepare(`
     UPDATE models SET
       display_name = @displayName, intelligence_rank = @intelligenceRank, speed_rank = @speedRank,
@@ -566,6 +584,21 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
       supports_vision = @supportsVision, supports_tools = @supportsTools,
       enabled = @enabled
     WHERE id = @id
+      AND (
+        display_name IS NOT @displayName OR
+        intelligence_rank IS NOT @intelligenceRank OR
+        speed_rank IS NOT @speedRank OR
+        size_label IS NOT @sizeLabel OR
+        rpm_limit IS NOT @rpm OR
+        rpd_limit IS NOT @rpd OR
+        tpm_limit IS NOT @tpm OR
+        tpd_limit IS NOT @tpd OR
+        monthly_token_budget IS NOT @monthlyTokenBudget OR
+        context_window IS NOT @contextWindow OR
+        supports_vision IS NOT @supportsVision OR
+        supports_tools IS NOT @supportsTools OR
+        enabled IS NOT @enabled
+      )
   `);
   const adoptModel = db.prepare("UPDATE models SET source = 'catalog' WHERE id = ?");
   const insertModel = db.prepare(`
@@ -578,12 +611,19 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
   `);
 
   // Generative-media models go to their own table (never the chat router's pool).
-  const selectMedia = db.prepare('SELECT id, enabled, source FROM media_models WHERE platform = ? AND model_id = ?');
   const updateMedia = db.prepare(`
     UPDATE media_models SET
       display_name = @displayName, modality = @modality, priority = @priority,
       quota_label = @quotaLabel, enabled = @enabled, meta_json = @metaJson
     WHERE id = @id
+      AND (
+        display_name IS NOT @displayName OR
+        modality IS NOT @modality OR
+        priority IS NOT @priority OR
+        quota_label IS NOT @quotaLabel OR
+        enabled IS NOT @enabled OR
+        meta_json IS NOT @metaJson
+      )
   `);
   const insertMedia = db.prepare(`
     INSERT INTO media_models (platform, model_id, display_name, modality, priority, enabled, quota_label, meta_json, source)
@@ -596,14 +636,19 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
       display_name = @displayName, modality = 'transcription', priority = @priority,
       quota_label = @quotaLabel, enabled = @enabled, meta_json = @metaJson
     WHERE id = @id
+      AND (
+        display_name IS NOT @displayName OR
+        modality IS NOT 'transcription' OR
+        priority IS NOT @priority OR
+        quota_label IS NOT @quotaLabel OR
+        enabled IS NOT @enabled OR
+        meta_json IS NOT @metaJson
+      )
   `);
   const insertTranscription = db.prepare(`
     INSERT INTO media_models (platform, model_id, display_name, modality, priority, enabled, quota_label, meta_json, source)
     VALUES (@platform, @modelId, @displayName, 'transcription', @priority, @enabled, @quotaLabel, @metaJson, 'catalog')
   `);
-  const selectEmbedding = db.prepare(
-    'SELECT id, enabled, source FROM embedding_models WHERE platform = ? AND model_id = ?',
-  );
   const updateEmbedding = db.prepare(`
     UPDATE embedding_models SET
       family = @family, display_name = @displayName, dimensions = @dimensions,
@@ -611,6 +656,19 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
       quota_label = @quotaLabel, enabled = @enabled,
       rpm_limit = @rpm, rpd_limit = @rpd, tpm_limit = @tpm, tpd_limit = @tpd
     WHERE id = @id
+      AND (
+        family IS NOT @family OR
+        display_name IS NOT @displayName OR
+        dimensions IS NOT @dimensions OR
+        max_input_tokens IS NOT @maxInputTokens OR
+        priority IS NOT @priority OR
+        quota_label IS NOT @quotaLabel OR
+        enabled IS NOT @enabled OR
+        rpm_limit IS NOT @rpm OR
+        rpd_limit IS NOT @rpd OR
+        tpm_limit IS NOT @tpm OR
+        tpd_limit IS NOT @tpd
+      )
   `);
   const insertEmbedding = db.prepare(`
     INSERT INTO embedding_models
@@ -622,6 +680,26 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
   `);
 
   const apply = db.transaction(() => {
+    const modelRows = new Map<string, CatalogCacheRow>();
+    for (const row of db.prepare(
+      'SELECT id, platform, model_id, enabled, source FROM models',
+    ).all() as CatalogCacheRow[]) {
+      modelRows.set(catalogCacheKey(row.platform, row.model_id), row);
+    }
+
+    const mediaRows = new Map<string, CatalogCacheRow>();
+    for (const row of db.prepare(
+      'SELECT id, platform, model_id, enabled, source FROM media_models',
+    ).all() as CatalogCacheRow[]) {
+      mediaRows.set(catalogCacheKey(row.platform, row.model_id), row);
+    }
+
+    const embeddingRows = new Map<string, CatalogCacheRow>();
+    for (const row of db.prepare(
+      'SELECT id, platform, model_id, enabled, source FROM embedding_models',
+    ).all() as CatalogCacheRow[]) {
+      embeddingRows.set(catalogCacheKey(row.platform, row.model_id), row);
+    }
     const inCatalog = new Set<string>();
     const inMediaCatalog = new Set<string>();
     const inEmbeddingCatalog = new Set<string>();
@@ -629,6 +707,21 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
     const inVideoCatalog = new Set<string>();
     const inSearchCatalog = new Set<string>();
     const inDecisionCatalog = new Set<string>();
+    // User tombstones are immutable during catalog application: upstream
+    // retirements may be lifted, but user deletions must remain excluded.
+    // Read them once instead of issuing one SQLite query per catalog row.
+    const userTombstones = db.prepare(
+      "SELECT kind, platform, model_id FROM catalog_model_tombstones WHERE source = 'user'",
+    ).all() as { kind: 'chat' | 'media'; platform: string; model_id: string }[];
+    const userChatTombstones = new Set<string>();
+    const userMediaTombstones = new Set<string>();
+    for (const tombstone of userTombstones) {
+      const key = JSON.stringify([tombstone.platform, tombstone.model_id]);
+      if (tombstone.kind === 'chat') userChatTombstones.add(key);
+      else if (tombstone.kind === 'media') userMediaTombstones.add(key);
+    }
+    const isUserTombstoned = (kind: 'chat' | 'media', platform: string, modelId: string): boolean =>
+      (kind === 'chat' ? userChatTombstones : userMediaTombstones).has(JSON.stringify([platform, modelId]));
     // Historical audio entries can duplicate a dedicated STT row. The STT
     // registry is authoritative; a disabled legacy listing must not disable
     // its still-enabled transcription route in the shared media table.
@@ -645,9 +738,9 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
           counts.skippedUnknownPlatform++;
           continue;
         }
-        if (isCatalogModelTombstoned(db, 'media', m.platform, m.modelId)) continue;
+        if (isUserTombstoned('media', m.platform, m.modelId)) continue;
         inMediaCatalog.add(`${m.platform}:${m.modelId}`);
-        const mrow = selectMedia.get(m.platform, m.modelId) as { id: number; enabled: number; source: string } | undefined;
+        const mrow = mediaRows.get(catalogCacheKey(m.platform, m.modelId));
         if (mrow && mrow.source === 'user') continue;
         // Generative-media meta carries only the adapter request flavor today;
         // a row without one stores NULL so the adapter keeps its default.
@@ -663,9 +756,11 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
         if (mrow) {
           const enabled = m.enabled ? mrow.enabled : 0; // catalog disable wins; local disable wins
           updateMedia.run({ ...mfields, id: mrow.id, enabled });
+          mrow.enabled = enabled;
           counts.updated++;
         } else {
-          insertMedia.run({ ...mfields, platform: m.platform, modelId: m.modelId, enabled: m.enabled ? 1 : 0 });
+          const inserted = insertMedia.run({ ...mfields, platform: m.platform, modelId: m.modelId, enabled: m.enabled ? 1 : 0 });
+          rememberCatalogInsert(mediaRows, m.platform, m.modelId, inserted.lastInsertRowid, m.enabled ? 1 : 0);
           counts.inserted++;
         }
         continue;
@@ -677,7 +772,7 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
         counts.skippedUnknownPlatform++;
         continue;
       }
-      if (isCatalogModelTombstoned(db, 'chat', m.platform, m.modelId)) continue;
+      if (isUserTombstoned('chat', m.platform, m.modelId)) continue;
       // A model auto-retired from a 410/end-of-life response (#634) is disabled,
       // not deleted. A catalog that STILL lists it — and lists it enabled — is
       // newer evidence than that one provider response, so lift the retirement.
@@ -688,9 +783,7 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
       if (m.enabled && newEvidence) reinstateUpstreamRetiredCatalogModel(db, m.platform, m.modelId);
       inCatalog.add(`${m.platform}:${m.modelId}`);
 
-      const row = selectModel.get(m.platform, m.modelId) as
-        | { id: number; enabled: number; source: string }
-        | undefined;
+      const row = modelRows.get(catalogCacheKey(m.platform, m.modelId));
       // Collision rule: if the user hand-added a model and the catalog later
       // ships the same platform:model_id, the user row wins — the catalog
       // neither clobbers its metadata nor adopts it (same spirit as the
@@ -702,7 +795,10 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
       // row over: the metadata below replaces discovery's guesses and the row
       // becomes catalog-owned (pruned with the catalog from then on). Local
       // disables survive, like on any catalog row.
-      if (row && row.source === DISCOVERED_MODEL_SOURCE) adoptModel.run(row.id);
+      if (row && row.source === DISCOVERED_MODEL_SOURCE) {
+        adoptModel.run(row.id);
+        row.source = 'catalog';
+      }
       const fields = {
         displayName: m.displayName,
         intelligenceRank: m.intelligenceRank,
@@ -720,13 +816,13 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
         // Catalog disable wins (dead upstream); local disable also wins.
         const enabled = m.enabled ? row.enabled : 0;
         updateModel.run({ ...fields, id: row.id, enabled });
+        row.enabled = enabled;
         refreshModelOverrideBaselines(db, m.platform, m.modelId);
-        applyModelOverrides(db, m.platform, m.modelId);
         counts.updated++;
       } else {
-        insertModel.run({ ...fields, platform: m.platform, modelId: m.modelId, enabled: m.enabled ? 1 : 0 });
+        const inserted = insertModel.run({ ...fields, platform: m.platform, modelId: m.modelId, enabled: m.enabled ? 1 : 0 });
+        rememberCatalogInsert(modelRows, m.platform, m.modelId, inserted.lastInsertRowid, m.enabled ? 1 : 0);
         refreshModelOverrideBaselines(db, m.platform, m.modelId);
-        applyModelOverrides(db, m.platform, m.modelId);
         counts.inserted++;
       }
     }
@@ -740,7 +836,7 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
           counts.skippedUnknownPlatform++;
           continue;
         }
-        if (isCatalogModelTombstoned(db, 'media', m.platform, m.modelId)) continue;
+        if (isUserTombstoned('media', m.platform, m.modelId)) continue;
         inVideoCatalog.add(`${m.platform}:${m.modelId}`);
         const meta = typeof m.providerModelId === 'string'
           ? JSON.stringify({ providerModelId: m.providerModelId })
@@ -752,14 +848,16 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
           quotaLabel: m.quotaLabel ?? '',
           metaJson: meta,
         };
-        const row = selectMedia.get(m.platform, m.modelId) as { id: number; enabled: number; source: string } | undefined;
+        const row = mediaRows.get(catalogCacheKey(m.platform, m.modelId));
         if (row && row.source === 'user') continue;
         if (row) {
           const enabled = m.enabled ? row.enabled : 0;
           updateMedia.run({ ...fields, id: row.id, enabled });
+          row.enabled = enabled;
           counts.updated++;
         } else {
-          insertMedia.run({ ...fields, platform: m.platform, modelId: m.modelId, enabled: m.enabled ? 1 : 0 });
+          const inserted = insertMedia.run({ ...fields, platform: m.platform, modelId: m.modelId, enabled: m.enabled ? 1 : 0 });
+          rememberCatalogInsert(mediaRows, m.platform, m.modelId, inserted.lastInsertRowid, m.enabled ? 1 : 0);
           counts.inserted++;
         }
       }
@@ -775,7 +873,7 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
           counts.skippedUnknownPlatform++;
           continue;
         }
-        if (isCatalogModelTombstoned(db, 'media', e.platform, e.engineId)) continue;
+        if (isUserTombstoned('media', e.platform, e.engineId)) continue;
         inSearchCatalog.add(`${e.platform}:${e.engineId}`);
         const meta: Record<string, unknown> = {};
         if (e.creditsPerQuery !== undefined) meta.creditsPerQuery = e.creditsPerQuery;
@@ -794,14 +892,16 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
           quotaLabel: e.quotaLabel ?? '',
           metaJson: JSON.stringify(meta),
         };
-        const row = selectMedia.get(e.platform, e.engineId) as { id: number; enabled: number; source: string } | undefined;
+        const row = mediaRows.get(catalogCacheKey(e.platform, e.engineId));
         if (row && row.source === 'user') continue;
         if (row) {
           const enabled = e.enabled ? row.enabled : 0;
           updateMedia.run({ ...fields, id: row.id, enabled });
+          row.enabled = enabled;
           counts.updated++;
         } else {
-          insertMedia.run({ ...fields, platform: e.platform, modelId: e.engineId, enabled: e.enabled ? 1 : 0 });
+          const inserted = insertMedia.run({ ...fields, platform: e.platform, modelId: e.engineId, enabled: e.enabled ? 1 : 0 });
+          rememberCatalogInsert(mediaRows, e.platform, e.engineId, inserted.lastInsertRowid, e.enabled ? 1 : 0);
           counts.inserted++;
         }
       }
@@ -811,17 +911,17 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
     const specialistIds = new Set<string>();
     for (const m of catalog.specialistTextModels ?? []) {
       if (specialistTask(m.modelId, m.platform) !== m.task) { counts.skippedUnknownPlatform++; continue; }
-      if (isCatalogModelTombstoned(db, 'media', m.platform, m.modelId)) continue;
+      if (isUserTombstoned('media', m.platform, m.modelId)) continue;
       specialistIds.add(m.platform+':'+m.modelId);
-      const row = selectMedia.get(m.platform, m.modelId) as {id:number;enabled:number;source:string}|undefined;
+      const row = mediaRows.get(catalogCacheKey(m.platform, m.modelId));
       if (row && row.source === 'user') continue;
       const fields = {displayName:m.displayName, modality:m.task, priority:0, quotaLabel:m.quotaLabel ?? '', metaJson:null};
-      if (row) { updateMedia.run({...fields, id:row.id, enabled:m.enabled ? row.enabled : 0}); counts.updated++; }
-      else { insertMedia.run({...fields, platform:m.platform, modelId:m.modelId, enabled:m.enabled ? 1 : 0}); counts.inserted++; }
+      if (row) { const enabled = m.enabled ? row.enabled : 0; updateMedia.run({...fields, id:row.id, enabled}); row.enabled = enabled; counts.updated++; }
+      else { const inserted = insertMedia.run({...fields, platform:m.platform, modelId:m.modelId, enabled:m.enabled ? 1 : 0}); rememberCatalogInsert(mediaRows, m.platform, m.modelId, inserted.lastInsertRowid, m.enabled ? 1 : 0); counts.inserted++; }
     }
     // A downgrade to a free snapshot lacking the registry must revoke these rows.
     for (const row of db.prepare("SELECT id,platform,model_id FROM media_models WHERE modality IN ('translation','summarization') AND source = 'catalog'").all() as {id:number;platform:string;model_id:string}[]) {
-      if (!specialistIds.has(row.platform+':'+row.model_id)) { db.prepare('DELETE FROM media_models WHERE id=?').run(row.id); counts.removed++; }
+      if (!specialistIds.has(row.platform+':'+row.model_id)) { db.prepare('DELETE FROM media_models WHERE id=?').run(row.id); mediaRows.delete(catalogCacheKey(row.platform, row.model_id)); counts.removed++; }
     }
 
     // Decision models: their own optional full snapshot, like search engines.
@@ -832,7 +932,7 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
           counts.skippedUnknownPlatform++;
           continue;
         }
-        if (isCatalogModelTombstoned(db, 'media', m.platform, m.modelId)) continue;
+        if (isUserTombstoned('media', m.platform, m.modelId)) continue;
         inDecisionCatalog.add(`${m.platform}:${m.modelId}`);
         const meta: Record<string, unknown> = {};
         if (typeof m.contextWindow === 'number') meta.contextWindow = m.contextWindow;
@@ -844,14 +944,16 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
           quotaLabel: m.quotaLabel ?? '',
           metaJson: JSON.stringify(meta),
         };
-        const row = selectMedia.get(m.platform, m.modelId) as { id: number; enabled: number; source: string } | undefined;
+        const row = mediaRows.get(catalogCacheKey(m.platform, m.modelId));
         if (row && row.source === 'user') continue;
         if (row) {
           const enabled = m.enabled ? row.enabled : 0;
           updateMedia.run({ ...fields, id: row.id, enabled });
+          row.enabled = enabled;
           counts.updated++;
         } else {
-          insertMedia.run({ ...fields, platform: m.platform, modelId: m.modelId, enabled: m.enabled ? 1 : 0 });
+          const inserted = insertMedia.run({ ...fields, platform: m.platform, modelId: m.modelId, enabled: m.enabled ? 1 : 0 });
+          rememberCatalogInsert(mediaRows, m.platform, m.modelId, inserted.lastInsertRowid, m.enabled ? 1 : 0);
           counts.inserted++;
         }
       }
@@ -866,7 +968,7 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
           continue;
         }
         inEmbeddingCatalog.add(`${m.platform}:${m.modelId}`);
-        const row = selectEmbedding.get(m.platform, m.modelId) as { id: number; enabled: number; source: string } | undefined;
+        const row = embeddingRows.get(catalogCacheKey(m.platform, m.modelId));
         // A row the operator owns wins outright, exactly like the chat path:
         // the catalog neither clobbers its metadata nor adopts it, and the
         // prune below leaves it alone because it is not source='catalog'.
@@ -889,14 +991,16 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
         if (row) {
           const enabled = m.enabled ? row.enabled : 0; // catalog and local disables both win
           updateEmbedding.run({ ...fields, id: row.id, enabled });
+          row.enabled = enabled;
           counts.updated++;
         } else {
-          insertEmbedding.run({
+          const inserted = insertEmbedding.run({
             ...fields,
             platform: m.platform,
             modelId: m.modelId,
             enabled: m.enabled ? 1 : 0,
           });
+          rememberCatalogInsert(embeddingRows, m.platform, m.modelId, inserted.lastInsertRowid, m.enabled ? 1 : 0);
           counts.inserted++;
         }
       }
@@ -912,7 +1016,7 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
           counts.skippedUnknownPlatform++;
           continue;
         }
-        if (isCatalogModelTombstoned(db, 'media', m.platform, m.modelId)) continue;
+        if (isUserTombstoned('media', m.platform, m.modelId)) continue;
         inTranscriptionCatalog.add(`${m.platform}:${m.modelId}`);
         const meta: Record<string, unknown> = {};
         if (m.subtitleFormats?.length) meta.subtitleFormats = m.subtitleFormats;
@@ -924,14 +1028,16 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
           quotaLabel: m.quotaLabel ?? '',
           metaJson: Object.keys(meta).length > 0 ? JSON.stringify(meta) : null,
         };
-        const row = selectMedia.get(m.platform, m.modelId) as { id: number; enabled: number; source: string } | undefined;
+        const row = mediaRows.get(catalogCacheKey(m.platform, m.modelId));
         if (row && row.source === 'user') continue;
         if (row) {
           const enabled = m.enabled ? row.enabled : 0; // catalog and local disables both win
           updateTranscription.run({ ...fields, id: row.id, enabled });
+          row.enabled = enabled;
           counts.updated++;
         } else {
-          insertTranscription.run({ ...fields, platform: m.platform, modelId: m.modelId, enabled: m.enabled ? 1 : 0 });
+          const inserted = insertTranscription.run({ ...fields, platform: m.platform, modelId: m.modelId, enabled: m.enabled ? 1 : 0 });
+          rememberCatalogInsert(mediaRows, m.platform, m.modelId, inserted.lastInsertRowid, m.enabled ? 1 : 0);
           counts.inserted++;
         }
       }

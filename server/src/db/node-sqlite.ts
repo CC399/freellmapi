@@ -74,7 +74,14 @@ export const nodeSqliteFactory: DbFactory = (resolvedPath) => {
     memory: resolvedPath === ':memory:',
     prepare: (sql) => wrapStatement(raw.prepare(sql)),
     exec: (sql) => raw.exec(sql),
-    pragma: (source) => raw.prepare(`PRAGMA ${source}`).all(),
+    pragma: (source, options) => {
+      const rows = raw.prepare(`PRAGMA ${source}`).all();
+      if (options?.simple) {
+        const firstRow = rows[0] as Record<string, unknown> | undefined;
+        return firstRow ? Object.values(firstRow)[0] : undefined;
+      }
+      return rows;
+    },
     close: () => raw.close(),
     transaction: <F extends (...args: any[]) => unknown>(fn: F): F => {
       const wrapped = function (this: unknown, ...args: Parameters<F>): ReturnType<F> {

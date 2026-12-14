@@ -128,8 +128,10 @@ export function refreshModelOverrideBaselines(db: Db, platform: string, modelId:
     const value = modelRowValue(row, key);
     if (value !== undefined) baselines[key] = value as never;
   }
+  const nextJson = JSON.stringify({ ...overrides, [CATALOG_BASELINE_KEY]: baselines });
+  if (nextJson === existing.overrides_json) return;
   db.prepare('UPDATE model_overrides SET overrides_json = ? WHERE platform = ? AND model_id = ?')
-    .run(JSON.stringify({ ...overrides, [CATALOG_BASELINE_KEY]: baselines }), platform, modelId);
+    .run(nextJson, platform, modelId);
 }
 
 /**
@@ -441,8 +443,13 @@ export function applyModelOverrides(
     assignments.push(`${OVERRIDE_COLUMNS[key]} = ?`);
     values.push(toDbValue(key, overrides[key]));
   }
-  values.push(platform, modelId);
-  db.prepare(`UPDATE models SET ${assignments.join(', ')} WHERE platform = ? AND model_id = ?`).run(...values);
+  const changedConditions = keys.map(key => `${OVERRIDE_COLUMNS[key]} IS NOT ?`);
+  db.prepare(`
+    UPDATE models
+       SET ${assignments.join(', ')}
+     WHERE platform = ? AND model_id = ?
+       AND (${changedConditions.join(' OR ')})
+  `).run(...values, platform, modelId, ...values);
   return true;
 }
 

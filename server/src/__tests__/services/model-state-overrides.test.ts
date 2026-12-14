@@ -1,7 +1,10 @@
 import { beforeEach, it, expect } from 'vitest';
 import { initDb, getDb, setSetting } from '../../db/index.js';
 import { applyCatalog } from '../../services/catalog-sync.js';
-import { upsertModelOverrides, applyModelOverrides, getModelOverrides } from '../../services/model-state.js';
+import {
+  upsertModelOverrides, applyModelOverrides, getModelOverrides,
+  refreshModelOverrideBaselines,
+} from '../../services/model-state.js';
 
 const model = {
   platform: 'groq', modelId: 'override-test', displayName: 'Catalog name', intelligenceRank: 1,
@@ -54,4 +57,45 @@ it('drops restored boolean and null fields while keeping unrelated edits', () =>
   expect(overrides.displayName).toBe('Local name');
   expect(overrides.supportsVision).toBeUndefined();
   expect(overrides.rpdLimit).toBeUndefined();
+});
+
+
+it('does not write the model row when overrides are already applied', () => {
+  upsertModelOverrides(getDb(), 'groq', 'override-test', { displayName: 'Local name' }, { baselineRow: row() });
+  applyModelOverrides(getDb(), 'groq', 'override-test');
+
+  const modelId = row().id as number;
+  getDb().exec('CREATE TABLE override_write_probe (kind TEXT NOT NULL)');
+  try {
+    getDb().exec(
+      "CREATE TRIGGER override_probe AFTER UPDATE ON models " +
+      "WHEN OLD.id = " + modelId +
+      " BEGIN INSERT INTO override_write_probe VALUES ('model'); END",
+    );
+
+    expect(applyModelOverrides(getDb(), 'groq', 'override-test')).toBe(true);
+    expect(getDb().prepare('SELECT kind FROM override_write_probe').all()).toEqual([]);
+  } finally {
+    getDb().exec('DROP TRIGGER IF EXISTS override_probe');
+    getDb().exec('DROP TABLE IF EXISTS override_write_probe');
+  }
+});
+
+it('does not rewrite an unchanged catalog override baseline', () => {
+  upsertModelOverrides(getDb(), 'groq', 'override-test', { displayName: 'Local name' }, { baselineRow: row() });
+
+  getDb().exec('CREATE TABLE baseline_write_probe (kind TEXT NOT NULL)');
+  try {
+    getDb().exec(
+      "CREATE TRIGGER baseline_probe AFTER UPDATE ON model_overrides " +
+      "WHEN OLD.platform = 'groq' AND OLD.model_id = 'override-test' " +
+      "BEGIN INSERT INTO baseline_write_probe VALUES ('baseline'); END",
+    );
+
+    refreshModelOverrideBaselines(getDb(), 'groq', 'override-test');
+    expect(getDb().prepare('SELECT kind FROM baseline_write_probe').all()).toEqual([]);
+  } finally {
+    getDb().exec('DROP TRIGGER IF EXISTS baseline_probe');
+    getDb().exec('DROP TABLE IF EXISTS baseline_write_probe');
+  }
 });

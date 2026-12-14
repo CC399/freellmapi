@@ -22,6 +22,7 @@ import { apiFetch } from '@/lib/api'
 import { toast } from '@/lib/toast'
 import {
   buildGroups,
+  sortGroupsByRateUsage,
   clampRankToIndex,
   isGroupDepleted,
   groupMatchesQuery,
@@ -295,7 +296,11 @@ export default function FallbackPage() {
 
   // ── Model unification: a model served by several providers is always shown as
   // one logical row that links to its own page (the on/off toggle was removed). ─
-  const orderedGroups = useMemo(() => buildGroups(rows, isManual, rateUsageByModel), [rows, isManual, rateUsageByModel])
+  const baseGroups = useMemo(() => buildGroups(rows, isManual), [rows, isManual])
+  const orderedGroups = useMemo(
+    () => sortGroupsByRateUsage(baseGroups, rateUsageByModel, isManual),
+    [baseGroups, rateUsageByModel, isManual],
+  )
 
   // Catalog search + filters (#343). Filtering operates on whole logical-model
   // groups; rank stays the model's position in the full chain so the numbers

@@ -849,11 +849,25 @@ export function listSearchEngines(): SearchEngineView[] {
     `).all() as { platform: string; engine_id: string; n: number }[]).map(r => [`${r.platform}:${r.engine_id}`, r.n]),
   );
 
+  const keysByPlatform = new Map<string, typeof keyRows>();
+  const customKeysById = new Map<number, (typeof keyRows)[number]>();
+
+  for (const key of keyRows) {
+    if (key.platform === 'custom') {
+      customKeysById.set(key.id, key);
+    } else {
+      const platformKeys = keysByPlatform.get(key.platform);
+      if (platformKeys) platformKeys.push(key);
+      else keysByPlatform.set(key.platform, [key]);
+    }
+  }
+
   return orderedEngines().map(row => {
     const meta = parseSearchMeta(row.meta_json);
+    const customKey = row.key_id == null ? undefined : customKeysById.get(row.key_id);
     const keys = row.platform === 'custom'
-      ? keyRows.filter(k => k.id === row.key_id)
-      : keyRows.filter(k => k.platform === row.platform);
+      ? (customKey ? [customKey] : [])
+      : (keysByPlatform.get(row.platform) ?? []);
     const premiumSince = typeof meta.premiumSince === 'string' ? meta.premiumSince : null;
     const premiumMs = premiumSince ? Date.parse(premiumSince) : NaN;
     return {

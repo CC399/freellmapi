@@ -269,6 +269,29 @@ describe('decision service', () => {
     expect(or).toMatchObject({ modelId: 'inception/mercury-decide:free', keyCount: 0, decisionsThisMonth: 0 });
   });
 
+  it('counts custom decision keys per model binding', () => {
+    const keyA = addKey('custom', 'custom-key-a');
+    const keyB = addKey('custom', 'custom-key-b');
+
+    const insert = getDb().prepare(`
+      INSERT INTO media_models
+        (platform, model_id, display_name, modality, priority, enabled, quota_label, key_id)
+      VALUES ('custom', ?, ?, 'decision', 20, 1, 'custom endpoint', ?)
+    `);
+
+    insert.run('custom-model-a', 'Custom A', keyA);
+    insert.run('custom-model-b', 'Custom B', keyB);
+
+    getDb().prepare("UPDATE api_keys SET enabled = 0 WHERE id = ?").run(keyB);
+
+    const models = listDecisionModels();
+    const modelA = models.find(m => m.modelId === 'custom-model-a');
+    const modelB = models.find(m => m.modelId === 'custom-model-b');
+
+    expect(modelA).toMatchObject({ keyCount: 1, healthyKeyCount: 1 });
+    expect(modelB).toMatchObject({ keyCount: 1, healthyKeyCount: 0 });
+  });
+
   it('keeps decision models off the image/audio media list', () => {
     expect(listAllMediaModels().some(m => m.modality === 'decision')).toBe(false);
   });

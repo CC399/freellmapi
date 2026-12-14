@@ -553,6 +553,27 @@ export interface ModelGroupRow {
 // score order survives inside each partition. Manual mode deliberately opts
 // out: the visible order there is the operator's explicit drag-arranged ladder
 // and must not reshuffle under them (the graying still applies).
+export function sortGroupsByRateUsage(
+  groups: ModelGroupRow[],
+  rateUsage?: ReadonlyMap<number, RateLimitUsageRow>,
+  isManual = false,
+): ModelGroupRow[] {
+  if (!rateUsage || isManual) return groups
+
+  const sortedGroups = groups.map(g => ({ ...g, members: [...g.members] }))
+  const depleted = (m: Row) => isMemberDepleted(rateUsage.get(m.modelDbId))
+
+  for (const g of sortedGroups) {
+    g.members.sort((a, b) => Number(depleted(a)) - Number(depleted(b)))
+  }
+
+  sortedGroups.sort((a, b) =>
+    Number(isGroupDepleted(a.members, rateUsage)) - Number(isGroupDepleted(b.members, rateUsage)),
+  )
+
+  return sortedGroups
+}
+
 export function buildGroups(
   rows: Row[],
   isManual: boolean,
@@ -575,12 +596,7 @@ export function buildGroups(
       ? Math.min(...a.members.map(m => m.priority)) - Math.min(...b.members.map(m => m.priority))
       : Math.max(...b.members.map(m => m.score ?? 0)) - Math.max(...a.members.map(m => m.score ?? 0)),
   )
-  if (rateUsage && !isManual) {
-    const depleted = (m: Row) => isMemberDepleted(rateUsage.get(m.modelDbId))
-    for (const g of groups) g.members.sort((a, b) => Number(depleted(a)) - Number(depleted(b)))
-    groups.sort((a, b) => Number(isGroupDepleted(a.members, rateUsage)) - Number(isGroupDepleted(b.members, rateUsage)))
-  }
-  return groups
+  return rateUsage ? sortGroupsByRateUsage(groups, rateUsage, isManual) : groups
 }
 
 // Clamp a typed 1-based rank (#1317) to a valid 0-based index into the visible

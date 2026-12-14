@@ -105,6 +105,110 @@ describe('applyCatalog', () => {
     initDb(':memory:');
   });
 
+  it('skips redundant chat and embedding updates on identical catalog sync', () => {
+    const db = getDb();
+    const embeddings = existingAsCatalogEmbeddings();
+    expect(embeddings.length).toBeGreaterThan(0);
+
+    const catalog = catalogOf([
+      ...existingAsCatalogModels(),
+      baseModel({ modelId: 'noop-update-model', displayName: 'No-op update model' }),
+    ]);
+    catalog.embeddings = embeddings;
+
+    applyCatalog(db, catalog);
+
+    const model = db.prepare(
+      "SELECT id FROM models WHERE platform = ? AND model_id = ?",
+    ).get('groq', 'noop-update-model') as { id: number } | undefined;
+
+    const embedding = db.prepare(
+      "SELECT id FROM embedding_models WHERE platform = ? AND model_id = ?",
+    ).get(embeddings[0].platform, embeddings[0].modelId) as { id: number } | undefined;
+
+    expect(model).toBeDefined();
+    expect(embedding).toBeDefined();
+
+    db.exec("CREATE TABLE catalog_sync_write_probe (kind TEXT NOT NULL)");
+
+    try {
+      db.exec(
+        "CREATE TRIGGER catalog_sync_probe_model AFTER UPDATE ON models " +
+        "WHEN OLD.id = " + model!.id + " BEGIN " +
+        "INSERT INTO catalog_sync_write_probe (kind) VALUES ('model'); END",
+      );
+
+      db.exec(
+        "CREATE TRIGGER catalog_sync_probe_embedding AFTER UPDATE ON embedding_models " +
+        "WHEN OLD.id = " + embedding!.id + " BEGIN " +
+        "INSERT INTO catalog_sync_write_probe (kind) VALUES ('embedding'); END",
+      );
+
+      applyCatalog(db, catalog);
+
+      const writes = db.prepare(
+        "SELECT kind FROM catalog_sync_write_probe ORDER BY kind",
+      ).all();
+
+      expect(writes).toEqual([]);
+    } finally {
+      db.exec("DROP TRIGGER IF EXISTS catalog_sync_probe_model");
+      db.exec("DROP TRIGGER IF EXISTS catalog_sync_probe_embedding");
+      db.exec("DROP TABLE IF EXISTS catalog_sync_write_probe");
+    }
+  });
+
+  it('skips redundant media and transcription updates on identical catalog sync', () => {
+    const db = getDb();
+    const catalog = catalogOf([
+      ...existingAsCatalogModels(),
+      baseModel({
+        platform: 'cloudflare',
+        modelId: 'noop-image-model',
+        displayName: 'No-op image model',
+        modality: 'image',
+      }),
+    ]);
+    catalog.transcriptionModels = [{
+      platform: 'groq',
+      modelId: 'noop-transcription-model',
+      displayName: 'No-op transcription model',
+      priority: 1,
+      enabled: true,
+    }];
+
+    applyCatalog(db, catalog);
+
+    const image = db.prepare(
+      "SELECT id FROM media_models WHERE platform = 'cloudflare' AND model_id = 'noop-image-model'",
+    ).get() as { id: number };
+    const transcription = db.prepare(
+      "SELECT id FROM media_models WHERE platform = 'groq' AND model_id = 'noop-transcription-model'",
+    ).get() as { id: number };
+
+    db.exec("CREATE TABLE catalog_media_write_probe (kind TEXT NOT NULL)");
+    try {
+      db.exec(
+        "CREATE TRIGGER catalog_probe_image AFTER UPDATE ON media_models " +
+        "WHEN OLD.id = " + image.id +
+        " BEGIN INSERT INTO catalog_media_write_probe VALUES ('image'); END",
+      );
+      db.exec(
+        "CREATE TRIGGER catalog_probe_transcription AFTER UPDATE ON media_models " +
+        "WHEN OLD.id = " + transcription.id +
+        " BEGIN INSERT INTO catalog_media_write_probe VALUES ('transcription'); END",
+      );
+
+      applyCatalog(db, catalog);
+
+      expect(db.prepare('SELECT kind FROM catalog_media_write_probe ORDER BY kind').all()).toEqual([]);
+    } finally {
+      db.exec('DROP TRIGGER IF EXISTS catalog_probe_image');
+      db.exec('DROP TRIGGER IF EXISTS catalog_probe_transcription');
+      db.exec('DROP TABLE IF EXISTS catalog_media_write_probe');
+    }
+  });
+
   it('inserts a new model with a fallback_config row', () => {
     const models = existingAsCatalogModels();
     models.push(baseModel({ modelId: 'brand-new-model', displayName: 'Brand New' }));

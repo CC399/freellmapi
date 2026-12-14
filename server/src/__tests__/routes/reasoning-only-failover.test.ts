@@ -29,7 +29,7 @@ vi.mock('../../providers/index.js', async (importOriginal) => {
 });
 
 const { createApp } = await import('../../app.js');
-const { initDb, getDb, setSetting, getUnifiedApiKey } = await import('../../db/index.js');
+const { initDb, getDb, getSetting, setSetting, getUnifiedApiKey } = await import('../../db/index.js');
 const { encrypt } = await import('../../lib/crypto.js');
 const { setRoutingStrategy } = await import('../../services/router.js');
 const { TOOL_ARGUMENT_VALIDATION_SETTING } = await import('../../lib/tool-validate.js');
@@ -128,6 +128,62 @@ describe('reasoning-only turns fail over on the shared inbound-chat lane (#1184)
     expect(body.message?.content).toBe('the real answer');
     // The failed attempt's thinking trace must not leak into the served turn.
     expect(body.message?.thinking ?? '').not.toContain('all thinking');
+  });
+
+  it('non-streaming: the global retry budget aborts the third in-flight attempt', async () => {
+    let thirdSignal: AbortSignal | undefined;
+    let thirdAbortReason: unknown;
+
+    const previousFallbackTimeBudget = getSetting('fallback_time_budget_ms');
+    setSetting('fallback_time_budget_ms', '500');
+
+    chatCompletion
+      .mockResolvedValueOnce({
+        choices: [{ message: { reasoning_content: 'all thinking, no answer' }, finish_reason: 'stop' }],
+      })
+      .mockResolvedValueOnce({
+        choices: [{ message: { reasoning_content: 'still no answer' }, finish_reason: 'stop' }],
+      })
+      .mockImplementationOnce((_apiKey: unknown, _messages: unknown, _modelId: unknown, options: any) => {
+        return new Promise((_resolve, reject) => {
+          const signal = options?.signal as AbortSignal | undefined;
+          thirdSignal = signal;
+
+          if (!signal) {
+            reject(new Error('third attempt did not receive an AbortSignal'));
+            return;
+          }
+
+          const rejectOnAbort = () => {
+            thirdAbortReason = signal.reason;
+            reject(signal.reason ?? new Error('aborted'));
+          };
+
+          if (signal.aborted) rejectOnAbort();
+          else signal.addEventListener('abort', rejectOnAbort, { once: true });
+        });
+      });
+
+    try {
+      const { status, raw } = await post(app(), {
+        model: 'auto',
+        messages: [{ role: 'user', content: 'hi' }],
+        stream: false,
+      });
+
+      expect(status).toBe(502);
+      expect(raw).toContain('empty_completion ×2');
+      expect(raw).toContain('retry time budget');
+      expect(chatCompletion).toHaveBeenCalledTimes(3);
+      expect(thirdSignal?.aborted).toBe(true);
+      expect((thirdAbortReason as any)?.hedgeAbort).toBe(true);
+    } finally {
+      if (previousFallbackTimeBudget === undefined) {
+        getDb().prepare("DELETE FROM settings WHERE key = 'fallback_time_budget_ms'").run();
+      } else {
+        setSetting('fallback_time_budget_ms', previousFallbackTimeBudget);
+      }
+    }
   });
 
   it('streaming: a thinking-only stream fails over and the client never sees attempt one', async () => {

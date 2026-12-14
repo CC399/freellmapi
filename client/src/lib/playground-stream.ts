@@ -173,13 +173,13 @@ export async function readChatStream(
       }
     }
   } finally {
-    // Releases the socket when we stopped early at [DONE]; a no-op once the
-    // stream is already exhausted or the fetch was aborted.
+    // Cancel any unread remainder, then release the reader lock.
     try {
       await reader.cancel()
     } catch {
       // The stream is already errored or closed — nothing to clean up.
     }
+    reader.releaseLock()
   }
 
   handlers.onDone?.(result)

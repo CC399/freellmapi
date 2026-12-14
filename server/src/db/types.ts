@@ -1,7 +1,8 @@
 export interface DbStatement {
+
   get(...params: unknown[]): unknown;
   all(...params: unknown[]): unknown[];
-  run(...params: unknown[]): { lastInsertRowid?: number | bigint; changes: number };
+  run(...params: unknown[]): { lastInsertRowid: number | bigint; changes: number };
 }
 
 export interface Db {
@@ -11,7 +12,7 @@ export interface Db {
   // callable with the same signature. The F extends constraint covers both
   // zero-arg transactions and the parameterised form used in routes/embeddings.
   transaction<F extends (...args: any[]) => unknown>(fn: F): F;
-  pragma(source: string): unknown;
+  pragma(source: string, options?: { simple?: boolean }): unknown;
   // Optional file metadata, populated when the backing store is better-sqlite3
   // (the default factory passes the raw handle through). Consumers that need a
   // filesystem location (e.g. the dev encryption-key file) must treat absence

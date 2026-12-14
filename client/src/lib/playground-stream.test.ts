@@ -212,6 +212,12 @@ describe('readChatStream', () => {
     expect(onDone).toHaveBeenCalledWith(result)
   })
 
+  it('releases the reader lock after normal completion', async () => {
+    const stream = streamOf(contentFrame('done') + 'data: [DONE]\n\n')
+    await readChatStream(stream)
+    expect(stream.locked).toBe(false)
+  })
+
   it('propagates a reader failure so the caller can show an error bubble', async () => {
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -220,5 +226,6 @@ describe('readChatStream', () => {
       },
     })
     await expect(readChatStream(stream)).rejects.toThrow('network went away')
+    expect(stream.locked).toBe(false)
   })
 })

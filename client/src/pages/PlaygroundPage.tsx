@@ -742,36 +742,45 @@ export default function PlaygroundPage() {
     }
     flush(true)
 
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      buf += dec.decode(value, { stream: true })
-      const lines = buf.split('\n')
-      buf = lines.pop() ?? ''
-      for (const line of lines) {
-        const tl = line.trim()
-        if (!tl.startsWith('data:')) continue
-        const d = tl.slice(5).trim()
-        if (d === '[DONE]') continue
-        let obj: any
-        try { obj = JSON.parse(d) } catch { continue }
-        if (obj._fusion) {
-          if (obj._fusion.event === 'panel') {
-            panel.push({ platform: obj._fusion.platform, model: obj._fusion.model, status: obj._fusion.status, content: obj._fusion.content, error: obj._fusion.error })
-          } else if (obj._fusion.event === 'judge') {
-            judge = { platform: obj._fusion.platform, model: obj._fusion.model }
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += dec.decode(value, { stream: true })
+        const lines = buf.split('\n')
+        buf = lines.pop() ?? ''
+        for (const line of lines) {
+          const tl = line.trim()
+          if (!tl.startsWith('data:')) continue
+          const d = tl.slice(5).trim()
+          if (d === '[DONE]') continue
+          let obj: any
+          try { obj = JSON.parse(d) } catch { continue }
+          if (obj._fusion) {
+            if (obj._fusion.event === 'panel') {
+              panel.push({ platform: obj._fusion.platform, model: obj._fusion.model, status: obj._fusion.status, content: obj._fusion.content, error: obj._fusion.error })
+            } else if (obj._fusion.event === 'judge') {
+              judge = { platform: obj._fusion.platform, model: obj._fusion.model }
+            }
+            flush(true)
+          } else if (obj.error) {
+            // An error bubble, not a reply: it is shown and saved as one, and
+            // never replayed to the model on the next turn.
+            failure = String(obj.error.message ?? t('common.unknownError'))
+            flush(true)
+          } else if (obj.choices) {
+            const delta = obj.choices[0]?.delta?.content
+            if (delta) { finalContent += delta; flush(true) }
           }
-          flush(true)
-        } else if (obj.error) {
-          // An error bubble, not a reply: it is shown and saved as one, and
-          // never replayed to the model on the next turn.
-          failure = String(obj.error.message ?? t('common.unknownError'))
-          flush(true)
-        } else if (obj.choices) {
-          const delta = obj.choices[0]?.delta?.content
-          if (delta) { finalContent += delta; flush(true) }
         }
       }
+    } finally {
+      try {
+        await reader.cancel()
+      } catch {
+        // The stream may already be closed or errored.
+      }
+      reader.releaseLock()
     }
     // The exchange is complete: one save, here, never per delta.
     await save(flush(false))

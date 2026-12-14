@@ -1160,21 +1160,42 @@ export interface DecisionModelView {
 export function listDecisionModels(): DecisionModelView[] {
   const db = getDb();
   const platforms = [...DECISION_PLATFORMS];
-  const keyRows = db.prepare(`
-    SELECT platform, enabled, status FROM api_keys
-     WHERE platform IN (${platforms.map(() => '?').join(', ')})
-  `).all(...platforms) as { platform: string; enabled: number; status: string }[];
-  const healthy = (k: { enabled: number; status: string }) => k.enabled === 1 && (k.status === 'healthy' || k.status === 'unknown');
+  const keyCounts = new Map(
+    (db.prepare(`
+      SELECT platform, COUNT(*) AS total,
+        SUM(CASE WHEN enabled = 1 AND status IN ('healthy', 'unknown') THEN 1 ELSE 0 END) AS healthy
+      FROM api_keys
+      WHERE platform IN (${platforms.map(() => '?').join(', ')})
+      GROUP BY platform
+    `).all(...platforms) as {
+      platform: string; total: number; healthy: number;
+    }[]).map(r => [r.platform, r]),
+  );
+  const customKeyStates = new Map(
+    (db.prepare(`
+      SELECT id, enabled, status FROM api_keys
+      WHERE id IN (
+        SELECT DISTINCT key_id FROM media_models
+        WHERE modality = ? AND platform = 'custom' AND key_id IS NOT NULL
+      )
+    `).all(DECISION_MODALITY) as {
+      id: number; enabled: number; status: string;
+    }[]).map(k => [k.id, k]),
+  );
   const monthCounts = new Map(
     (db.prepare(`
       SELECT platform, model_id, COUNT(*) AS n FROM decision_requests
-       WHERE status = 'ok' AND created_at >= datetime('now', 'start of month')
-       GROUP BY platform, model_id
-    `).all() as { platform: string; model_id: string; n: number }[]).map(r => [`${r.platform}:${r.model_id}`, r.n]),
+      WHERE status = 'ok' AND created_at >= datetime('now', 'start of month')
+      GROUP BY platform, model_id
+    `).all() as { platform: string; model_id: string; n: number }[])
+      .map(r => [`${r.platform}:${r.model_id}`, r.n]),
   );
   return allDecisionRows().map(row => {
     const meta = parseMeta(row.meta_json);
-    const keys = keyRows.filter(k => k.platform === row.platform);
+    const keys = keyCounts.get(row.platform);
+    const customKey = row.platform === 'custom' && row.key_id != null
+      ? customKeyStates.get(row.key_id)
+      : undefined;
     return {
       id: row.id,
       platform: row.platform,
@@ -1184,14 +1205,15 @@ export function listDecisionModels(): DecisionModelView[] {
       enabled: row.enabled === 1,
       quotaLabel: row.quota_label,
       contextWindow: typeof meta.contextWindow === 'number' ? meta.contextWindow : null,
-      keyCount: keys.length,
-      healthyKeyCount: keys.filter(healthy).length,
+      keyCount: row.platform === 'custom' ? (customKey ? 1 : 0) : (keys?.total ?? 0),
+      healthyKeyCount: row.platform === 'custom'
+        ? (customKey?.enabled === 1 && (customKey.status === 'healthy' || customKey.status === 'unknown') ? 1 : 0)
+        : (keys?.healthy ?? 0),
       decisionsThisMonth: monthCounts.get(`${row.platform}:${row.model_id}`) ?? 0,
       decisionFormat: row.platform === 'custom' ? customDecisionFormatOf(row.decision_format) : null,
     };
   });
 }
-
 /** Turn a decision model on or off. False when the id is not a decision model. */
 export function setDecisionModelEnabled(id: number, enabled: boolean): boolean {
   const info = getDb()

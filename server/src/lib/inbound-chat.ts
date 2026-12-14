@@ -48,7 +48,7 @@ import {
   startsWithDialectMarker,
 } from './tool-call-rescue.js';
 import { sanitizeProviderErrorMessage } from './error-redaction.js';
-import { newClientAbortError, isUpstreamClassificationOutput } from './error-classify.js';
+import { newClientAbortError, newHedgeAbortError, isUpstreamClassificationOutput } from './error-classify.js';
 import { logRequest } from './request-log.js';
 import { startStreamKeepalive, streamKeepaliveMs } from './stream-keepalive.js';
 import { getStickyModel, setStickyModel } from '../routes/proxy.js';
@@ -218,6 +218,7 @@ export async function runInboundChat(
   const schemas = toolSchemaMap(input.tools);
   let clientGone = false;
   const clientAbort = new AbortController();
+  let attemptAbort = new AbortController();
   let stopKeepalive = () => {};
   res.on('close', () => {
     stopKeepalive();
@@ -275,6 +276,10 @@ export async function runInboundChat(
     requireVision: imageRequest,
     logIdentity: { surface: 'inbound chat', requestedModel: input.model ?? 'auto' },
     clientGone: () => clientGone,
+    abortInFlight: !input.stream ? () => {
+      attemptAbort.abort(newHedgeAbortError());
+      attemptAbort = new AbortController();
+    } : undefined,
     route: () => {
       // #507: after the first 413 / context-length rejection the parser
       // latches the provider-reported REQUESTED size onto state. Inflate the
@@ -297,11 +302,12 @@ export async function runInboundChat(
     },
     dispatch: async (route, attempt) => {
       if (!input.stream) {
+        const attemptSignal = AbortSignal.any([clientAbort.signal, attemptAbort.signal]);
         const result = await route.provider.chatCompletion(
           route.apiKey,
           input.messages,
           route.modelId,
-          { ...options, contextBudget: routeOutputBudget(route, estimatedInputTokens) },
+          { ...options, signal: attemptSignal, contextBudget: routeOutputBudget(route, estimatedInputTokens) },
         );
         const message = result.choices?.[0]?.message;
         let text = contentToString(message?.content ?? '');

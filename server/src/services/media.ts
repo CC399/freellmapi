@@ -866,8 +866,8 @@ async function queuedImage(platform:'aihorde'|'xkiro',model:string,key:string|nu
   if(!allowed.includes(model)||p.n!=null&&p.n!==1||p.size!=null&&p.size!==size)throw new MediaError(platform+' requires one '+size+' image on a supported route',400);
   if(horde&&p.image&&p.image.length>1)throw new MediaError('AI Horde img2img accepts one source image',400);
   if(!horde&&!key)throw new MediaError('xKiro key required',401);
-  if(!cpuCanRunSharp())throw new MediaError('Image decoder unavailable',502);
-  const sharp=(await import('sharp')).default,base=horde?'https://aihorde.net/api/v2/generate/':'https://api.xkiro.com/v1/images/generations';
+  let sharp: typeof import('sharp').default | undefined;
+  const base=horde?'https://aihorde.net/api/v2/generate/':'https://api.xkiro.com/v1/images/generations';
   const hordeKey=key?.trim();
   const headers:Record<string,string>=horde?{apikey:hordeKey&&hordeKey!=='no-key'?hordeKey:'0000000000','Client-Agent':'FreeLLMAPI:1:freellmapi.co'}:{Authorization:'Bearer '+key};
   // Anonymous workers may quote a wait of 10–15 minutes. Only an explicit
@@ -883,6 +883,10 @@ async function queuedImage(platform:'aihorde'|'xkiro',model:string,key:string|nu
   const source=horde?p.inputImages?.[0]:undefined;
   let sourceB64:string|undefined;
   if(source){
+    // Load the optional decoder only when img2img actually needs transcoding.
+    if(!cpuCanRunSharp())throw new MediaError('Image decoder unavailable',502);
+    try{sharp=(await import('sharp')).default;}
+    catch{throw new MediaError('Image decoder unavailable',502);}
     // The Horde contract names a base64-encoded webp; transcode whatever the
     // caller sent (PNG/JPEG/WEBP) so workers always get the declared format.
     let webp:Buffer;
@@ -912,6 +916,13 @@ async function queuedImage(platform:'aihorde'|'xkiro',model:string,key:string|nu
       const reader=r.body.getReader(),chunks:Buffer[]=[];let n=0;
       try{for(;;){const {done,value}=await reader.read();if(done)break;n+=value.length;if(n>16*1024*1024)throw new MediaError('Image exceeds size limit',502);chunks.push(Buffer.from(value));}}finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
       bytes=Buffer.concat(chunks);
+    }
+    // Decode only after a provider has returned an image. This keeps
+    // credential, job-creation and cancellation flows independent of sharp.
+    if(!sharp){
+      if(!cpuCanRunSharp())throw new MediaError('Image decoder unavailable',502);
+      try{sharp=(await import('sharp')).default;}
+      catch{throw new MediaError('Image decoder unavailable',502);}
     }
     const normalized=await sharp(bytes,{limitInputPixels:16*1024*1024,failOn:'warning'}).png().toBuffer();
     if(normalized.length>16*1024*1024)throw new MediaError('Image exceeds size limit',502);

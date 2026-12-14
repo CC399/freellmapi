@@ -15,15 +15,15 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { AuthGate, ChangeCredentialsModal, type AuthStatus } from '@/components/auth-gate'
-import { CommandPalette } from '@/components/command-palette'
+const CommandPalette = lazy(() => import('@/components/command-palette').then(m => ({ default: m.CommandPalette })))
 import { openCommandPalette } from '@/components/command-palette-state'
 import { ErrorBoundary } from '@/components/error-boundary'
-import { SettingsDialog } from '@/components/settings-dialog'
-import { UpdatesDialog } from '@/components/updates-dialog'
+const SettingsDialog = lazy(() => import('@/components/settings-dialog').then(m => ({ default: m.SettingsDialog })))
+const UpdatesDialog = lazy(() => import('@/components/updates-dialog').then(m => ({ default: m.UpdatesDialog })))
 import { OPEN_UPDATES_EVENT } from '@/lib/updates'
 import { Toaster } from '@/components/toaster'
-import { UpdateReminder } from '@/components/update-reminder'
-import { NewBuildPrompt } from '@/components/new-build-prompt'
+const UpdateReminder = lazy(() => import('@/components/update-reminder').then(m => ({ default: m.UpdateReminder })))
+const NewBuildPrompt = lazy(() => import('@/components/new-build-prompt').then(m => ({ default: m.NewBuildPrompt })))
 import { usePremium } from '@/hooks/use-premium'
 import { I18nProvider, useI18n } from '@/i18n'
 import { apiFetch, logout } from '@/lib/api'
@@ -417,8 +417,8 @@ function Navbar() {
           </div>
         </div>
       </header>
-      <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} />
-      <UpdatesDialog open={updatesOpen} onOpenChange={setUpdatesOpen} />
+      <Suspense fallback={null}><SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} /></Suspense>
+      <Suspense fallback={null}><UpdatesDialog open={updatesOpen} onOpenChange={setUpdatesOpen} /></Suspense>
       {credentialsMode && (
         <ChangeCredentialsModal mode={credentialsMode} onClose={() => setCredentialsMode(null)} />
       )}
@@ -532,9 +532,11 @@ function App() {
                   </PageBoundary>
                 </PageContainer>
                 <Toaster />
-                <CommandPalette />
-                <UpdateReminder />
-                <NewBuildPrompt />
+                <Suspense fallback={null}>
+                  <CommandPalette />
+                  <UpdateReminder />
+                  <NewBuildPrompt />
+                </Suspense>
               </AppShell>
             </AuthGate>
           </BrowserRouter>
