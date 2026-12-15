@@ -103,6 +103,64 @@ describe('Gizmo strict text payload', () => {
   });
 });
 
+describe('BlockRun anonymous gateway', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const publicBase = 'https://blockrun.ai/api/v1';
+
+  it('uses the public endpoint without Authorization for anonymous chat', async () => {
+    const model = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning';
+    const fetch = vi.spyOn(global, 'fetch').mockResolvedValue(json(completion(model)));
+    await new BlockRunProvider().chatCompletion('no-key', messages, model);
+    expect(fetch.mock.calls[0][0]).toBe(`${publicBase}/chat/completions`);
+    expect(new Headers(fetch.mock.calls[0][1]?.headers).has('authorization')).toBe(false);
+  });
+
+  it('uses the public endpoint without Authorization for anonymous streaming', async () => {
+    const model = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning';
+    const fetch = vi.spyOn(global, 'fetch').mockResolvedValue(sse(model));
+    const stream = new BlockRunProvider().streamChatCompletion('no-key', messages, model);
+    await stream.next();
+    expect(fetch.mock.calls[0][0]).toBe(`${publicBase}/chat/completions`);
+    expect(new Headers(fetch.mock.calls[0][1]?.headers).has('authorization')).toBe(false);
+  });
+
+  it('validates anonymous access through the public model catalog, not /account', async () => {
+    const fetch = vi.spyOn(global, 'fetch').mockResolvedValue(json({ data: [{ id: 'wanted' }] }));
+    expect(await new BlockRunProvider().validateKey('no-key')).toBe(true);
+    expect(fetch.mock.calls[0][0]).toBe(`${publicBase}/models`);
+    expect(fetch.mock.calls[0][1]?.method).toBe('GET');
+    expect(new Headers(fetch.mock.calls[0][1]?.headers).has('authorization')).toBe(false);
+  });
+
+  it('rejects unapproved anonymous chat models before fetching', async () => {
+    const fetch = vi.spyOn(global, 'fetch');
+    await expect(new BlockRunProvider().chatCompletion(
+      'no-key', messages, 'nvidia/llama-3.2-11b-vision'
+    )).rejects.toMatchObject({ status: 400 });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'nvidia/muse-glimmer-30b',
+    'poolside/laguna-xs-2.1',
+  ])('rejects unapproved anonymous streaming model %s before fetching', async model => {
+    const fetch = vi.spyOn(global, 'fetch');
+    const stream = new BlockRunProvider().streamChatCompletion(
+      'no-key', messages, model
+    );
+    await expect(stream.next()).rejects.toMatchObject({ status: 400 });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('keeps the Enterprise endpoint for real credentials', async () => {
+    const fetch = vi.spyOn(global, 'fetch').mockResolvedValue(json({}));
+    expect(await new BlockRunProvider().validateKey('real-test-key')).toBe(true);
+    expect(fetch.mock.calls[0][0]).toBe('https://api.blockrun.ai/v1/account');
+    expect(new Headers(fetch.mock.calls[0][1]?.headers).get('authorization')).toBe('Bearer real-test-key');
+  });
+});
+
 describe('BlockRun identity guard', () => {
   afterEach(() => vi.restoreAllMocks());
   it.each(['other-model', undefined, ''])('rejects missing/substituted completion identity (%s)', async model => {

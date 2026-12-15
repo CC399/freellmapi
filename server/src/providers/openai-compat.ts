@@ -286,6 +286,12 @@ export class OpenAICompatProvider extends BaseProvider {
     return this.baseUrl;
   }
 
+  /** Resolve the request endpoint for a credential. Most providers use the
+   * configured base URL; providers with anonymous gateways may override it. */
+  protected requestBaseUrl(_apiKey: string): string {
+    return this.baseUrl;
+  }
+
   /** Resolve the parallel_tool_calls flag to send upstream. For providers that
    * only accept single tool calls (NVIDIA NIM), force `false` whenever tools are
    * present so the model never tries to emit two at once and 400s; otherwise pass
@@ -522,7 +528,7 @@ export class OpenAICompatProvider extends BaseProvider {
   ): Promise<ChatCompletionResponse> {
     const sampling = this.samplingForModel(modelId, options);
     const maxTokensField = this.maxTokensFieldFor(modelId, options, forceMaxCompletionTokens);
-    const res = await this.fetchWithTimeout(`${this.baseUrl}/chat/completions`, {
+    const res = await this.fetchWithTimeout(`${this.requestBaseUrl(apiKey)}/chat/completions`, {
       method: 'POST',
       headers: {
         ...this.authHeader(apiKey),
@@ -691,7 +697,7 @@ export class OpenAICompatProvider extends BaseProvider {
   ): AsyncGenerator<ChatCompletionChunk> {
     const sampling = this.samplingForModel(modelId, options);
     const maxTokensField = this.maxTokensFieldFor(modelId, options, forceMaxCompletionTokens);
-    const res = await this.fetchWithTimeout(`${this.baseUrl}/chat/completions`, {
+    const res = await this.fetchWithTimeout(`${this.requestBaseUrl(apiKey)}/chat/completions`, {
       method: 'POST',
       headers: {
         ...this.authHeader(apiKey),
