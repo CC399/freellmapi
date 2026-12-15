@@ -379,3 +379,77 @@ describe('key selection by remaining quota (#919)', () => {
     expect(picked).toEqual([k1, k2, k3, k1, k2, k3]);
   });
 });
+
+describe('probe availability ranking', () => {
+  function addProbe(
+    modelId: string,
+    keyId: number,
+    status: 'working' | 'unavailable',
+    lastProbedAt = new Date().toISOString(),
+    lastError: string | null = null,
+  ): void {
+    getDb().prepare(`
+      INSERT INTO model_probe_status
+        (platform, model_id, endpoint_scope, key_id, status, last_probed_at, last_error)
+      VALUES ('groq', ?, '', ?, ?, ?, ?)
+    `).run(modelId, keyId, status, lastProbedAt, lastError);
+  }
+
+  function seedPair(): { unavailableId: number; normalId: number; keyId: number } {
+    clearChain();
+    const keyId = addKey('groq', 'probe-ranking');
+    const unavailableId = addSyntheticModel('probe-unavailable', 1, true, 'groq');
+    const normalId = addSyntheticModel('probe-normal', 2, true, 'groq');
+
+    // Keep intrinsic scoring equal; manual priority is the baseline tiebreaker.
+    getDb().prepare(`
+      UPDATE models
+         SET intelligence_rank = 50, speed_rank = 50
+       WHERE id IN (?, ?)
+    `).run(unavailableId, normalId);
+
+    return { unavailableId, normalId, keyId };
+  }
+
+  it('demotes a model when every eligible key has a fresh unavailable probe', () => {
+    const { unavailableId, normalId, keyId } = seedPair();
+    addProbe('probe-unavailable', keyId, 'unavailable');
+
+    setRoutingStrategy('balanced');
+    const routed = routeRequest(100);
+    expect(routed.modelDbId).toBe(normalId);
+    routed.release?.();
+  });
+
+  it('does not penalize when another eligible key has no probe evidence', () => {
+    const { unavailableId, keyId } = seedPair();
+    setRoutingStrategy('balanced');
+
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      const baseline = routeRequest(100);
+      const baselineModelId = baseline.modelDbId;
+      baseline.release?.();
+
+      addKey('groq', 'probe-ranking-unknown');
+      addProbe('probe-unavailable', keyId, 'unavailable');
+
+      const withIncompleteEvidence = routeRequest(100);
+      expect(withIncompleteEvidence.modelDbId).toBe(baselineModelId);
+      withIncompleteEvidence.release?.();
+    } finally {
+      randomSpy.mockRestore();
+    }
+
+  });
+
+  it('preserves manual priority order even with fresh unavailable probes', () => {
+    const { unavailableId, keyId } = seedPair();
+    addProbe('probe-unavailable', keyId, 'unavailable');
+
+    setRoutingStrategy('priority');
+    const routed = routeRequest(100);
+    expect(routed.modelDbId).toBe(unavailableId);
+    routed.release?.();
+  });
+});

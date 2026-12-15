@@ -1227,6 +1227,121 @@ function usableKeyCountsByPlatform(db: Db): Map<string, number> {
 const KEY_COUNTS_TTL_MS = 5_000;
 let keyCountsCache: { db: Db; at: number; map: Map<string, number> } | null = null;
 
+
+// Probe availability is observation-only. Unknown, stale and inconclusive
+// results never affect routing or historical reliability.
+const PROBE_RESULT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+const PROBE_UNAVAILABLE_SCORE_FACTOR = 0.15;
+const PROBE_AVAILABILITY_CACHE_TTL_MS = 5_000;
+
+let probeAvailabilityCache: {
+  db: Db;
+  at: number;
+  signature: string;
+  unavailable: Set<number>;
+} | null = null;
+
+function probeTimestampIsFresh(value: string | null, now: number): boolean {
+  if (!value) return false;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp)
+    && timestamp <= now
+    && now - timestamp < PROBE_RESULT_MAX_AGE_MS;
+}
+
+function getProbeUnavailableModelIds(db: Db, chain: ChainRow[]): Set<number> {
+  const ids = [...new Set(chain.map(row => row.model_db_id))].sort((a, b) => a - b);
+  if (ids.length === 0) return new Set();
+
+  const signature = ids.join(',');
+  const now = Date.now();
+
+  if (
+    process.env.NODE_ENV !== 'test'
+    && probeAvailabilityCache?.db === db
+    && probeAvailabilityCache.signature === signature
+    && now >= probeAvailabilityCache.at
+    && now - probeAvailabilityCache.at < PROBE_AVAILABILITY_CACHE_TTL_MS
+  ) {
+    return probeAvailabilityCache.unavailable;
+  }
+
+  const placeholders = ids.map(() => '?').join(',');
+  const rows = db.prepare(`
+    SELECT
+      m.id AS modelDbId,
+      m.platform,
+      m.model_id AS modelId,
+      m.key_id AS modelKeyId,
+      k.id AS keyId,
+      k.model_scope_json AS modelScopeJson,
+      p.status AS probeStatus,
+      p.last_probed_at AS lastProbedAt,
+      p.last_error AS lastError
+    FROM models m
+    JOIN api_keys k
+      ON k.platform = m.platform
+      AND k.enabled = 1
+      AND k.status IN ('healthy', 'unknown')
+    LEFT JOIN model_probe_status p
+      ON p.platform = m.platform
+      AND p.model_id = m.model_id
+      AND COALESCE(p.endpoint_scope, '') = COALESCE(m.endpoint_scope, '')
+      AND p.key_id = k.id
+    WHERE m.id IN (${placeholders})
+  `).all(...ids) as {
+    modelDbId: number;
+    platform: string;
+    modelId: string;
+    modelKeyId: number | null;
+    keyId: number;
+    modelScopeJson: string | null;
+    probeStatus: string | null;
+    lastProbedAt: string | null;
+    lastError: string | null;
+  }[];
+
+  const eligibleByModel = new Map<number, typeof rows>();
+  const customPools = new Map<number, Set<number>>();
+
+  for (const row of rows) {
+    if (row.platform === 'custom' && row.modelKeyId != null) {
+      if (!customPools.has(row.modelDbId)) {
+        customPools.set(row.modelDbId, customEndpointKeyIds(db, row.modelKeyId));
+      }
+      if (!customPools.get(row.modelDbId)!.has(row.keyId)) continue;
+    }
+
+    if (!scopeAllows(parseModelScope(row.modelScopeJson), row.modelId)) continue;
+
+    const list = eligibleByModel.get(row.modelDbId);
+    if (list) list.push(row);
+    else eligibleByModel.set(row.modelDbId, [row]);
+  }
+
+  const unavailable = new Set<number>();
+
+  for (const [modelId, keys] of eligibleByModel) {
+    const hasWorkingKey = keys.some(row =>
+      row.probeStatus === 'working'
+      && row.lastError == null
+      && probeTimestampIsFresh(row.lastProbedAt, now)
+    );
+    if (hasWorkingKey) continue;
+
+    const everyKeyUnavailable = keys.length > 0 && keys.every(row =>
+      row.probeStatus === 'unavailable'
+      && row.lastError == null
+      && probeTimestampIsFresh(row.lastProbedAt, now)
+    );
+
+    if (everyKeyUnavailable) unavailable.add(modelId);
+  }
+
+  probeAvailabilityCache = { db, at: now, signature, unavailable };
+  return unavailable;
+}
+
 function scoreChainEntry(
   entry: ChainRow,
   weights: RoutingWeights,
@@ -1235,6 +1350,7 @@ function scoreChainEntry(
   sampled: boolean,
   keyCounts: Map<string, number>,
   headroomCfg: HeadroomThresholds,
+  probeUnavailable = false,
 ): ScoredEntry {
   const stats = statsCache?.get(modelStatsKey(entry.platform, entry.model_id, entry.endpoint_scope));
   const successes = stats?.successes ?? 0;
@@ -1289,10 +1405,11 @@ function scoreChainEntry(
   // Per-model env overrides (#738) scale the final score so a slow or
   // poor-quality model is demoted without being disabled outright — a manual
   // 'priority' chain can still select it.
-  const score = applyModelWeightOverride(
+  const baseScore = applyModelWeightOverride(
     combineScore({ reliability, speed, intelligence, headroom, rateLimit: rl }, weights),
     entry.model_id,
   );
+  const score = baseScore * (probeUnavailable ? PROBE_UNAVAILABLE_SCORE_FACTOR : 1);
   return { axes: { reliability, speed, intelligence }, headroom, rateLimit: rl, score };
 }
 
@@ -1395,6 +1512,7 @@ function orderChain(chain: ChainRow[], strategy: RoutingStrategy, sampled = true
 
   // Reliability floor: drop chronically-failing models before scoring (#filter).
   chain = applyReliabilityFloor(chain);
+  const probeUnavailable = getProbeUnavailableModelIds(getDb(), chain);
 
   const composites = chain.map(e => intelligenceComposite(e.size_label, e.intelligence_rank));
   const intelMin = composites.length ? Math.min(...composites) : 0;
@@ -1403,7 +1521,10 @@ function orderChain(chain: ChainRow[], strategy: RoutingStrategy, sampled = true
   const headroomCfg = getHeadroomThresholds();
 
   return chain
-    .map(e => ({ e, s: scoreChainEntry(e, weights, intelMin, intelMax, sampled, keyCounts, headroomCfg).score }))
+    .map(e => ({ e, s: scoreChainEntry(
+      e, weights, intelMin, intelMax, sampled, keyCounts, headroomCfg,
+      probeUnavailable.has(e.model_db_id),
+    ).score }))
     // Higher score first WITHIN a tier; manual priority breaks ties so the chain
     // still matters.
     .sort((a, b) => tier(a.e) - tier(b.e) || b.s - a.s || a.e.priority - b.e.priority)
@@ -2467,6 +2588,9 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
   const chain = rawChain.filter(e => e.enabled);
 
   const sortedChain = orderChain(chain, strategy, true, task);
+  const probeUnavailable = strategy === 'priority'
+    ? new Set<number>()
+    : getProbeUnavailableModelIds(db, chain);
 
   // Exploration toggle (#685/#707 follow-up): when enabled, give a model with
   // no reliability/speed samples a guaranteed chance to be tried, so it stops
@@ -2490,6 +2614,7 @@ export function routeRequest(estimatedTokens = 1000, skipKeys?: Set<string>, pre
     // a perpetual probe target — the explicit ban outranks exploration.
     const overrides = getModelWeightOverrides();
     const unmeasured = sortedChain.filter(e => {
+            if (probeUnavailable.has(e.model_db_id)) return false;
       if (overrides.get(e.model_id) === 0) return false;
       const stats = statsCache?.get(modelStatsKey(e.platform, e.model_id, e.endpoint_scope));
       if ((stats?.successes ?? 0) + (stats?.failures ?? 0) >= EXPLORE_MIN_SAMPLES) return false;

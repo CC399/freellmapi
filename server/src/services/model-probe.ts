@@ -38,6 +38,8 @@ import { withKeyProxy, withModelEgress } from '../lib/proxy.js';
 import { sanitizeProviderErrorMessage } from '../lib/error-redaction.js';
 import { providerLog } from '../lib/server-logs.js';
 import { inferQuotaPoolKey } from './provider-quota.js';
+import { parseModelScope, scopeAllows } from '../lib/model-scope.js';
+import { customEndpointKeyIds } from './custom-endpoint.js';
 
 // One pass every 30 minutes. Probes are quota-costing real requests; the point
 // is freshness on the scale of "an operator glances at the dashboard", not
@@ -106,11 +108,14 @@ export interface ProbePassResult {
 
 interface ProbeCandidateRow extends ProbeCandidate {
   lastProbedAt: string | null;
+  modelKeyId: number | null;
+  modelScopeJson: string | null;
 }
 
 export function selectProbeCandidates(db: Db, limit: number, now = Date.now()): ProbeCandidateRow[] {
   const rows = db.prepare(`
     SELECT m.id AS modelDbId, m.platform, m.model_id AS modelId, m.endpoint_scope AS endpointScope,
+           m.key_id AS modelKeyId, k.model_scope_json AS modelScopeJson,
            k.id AS keyId, COALESCE(p.last_probed_at, '') AS lastProbedAt
       FROM models m
       JOIN api_keys k ON k.platform = m.platform AND k.enabled = 1 AND k.status IN ('healthy', 'unknown')
@@ -122,12 +127,21 @@ export function selectProbeCandidates(db: Db, limit: number, now = Date.now()): 
      LIMIT ?
   `).all(limit * 8) as Array<{
     modelDbId: number; platform: string; modelId: string; endpointScope: string;
+    modelKeyId: number | null; modelScopeJson: string | null;
     keyId: number; lastProbedAt: string;
   }>;
 
   const out: ProbeCandidateRow[] = [];
   for (const row of rows) {
     if (out.length >= limit) break;
+
+    // Match router eligibility: custom models stay inside their endpoint's
+    // key pool, and every key must explicitly allow the model ID.
+    if (row.platform === 'custom' && row.modelKeyId != null) {
+      if (!customEndpointKeyIds(db, row.modelKeyId).has(row.keyId)) continue;
+    }
+    if (!scopeAllows(parseModelScope(row.modelScopeJson), row.modelId)) continue;
+
     if (row.lastProbedAt) {
       const seen = Date.parse(row.lastProbedAt.includes('T') ? row.lastProbedAt : row.lastProbedAt.replace(' ', 'T') + 'Z');
       if (Number.isFinite(seen) && now - seen < MODEL_PROBE_STALE_MS) continue;

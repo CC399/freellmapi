@@ -3,6 +3,7 @@ import { getDb, initDb } from '../../db/index.js';
 import { encrypt } from '../../lib/crypto.js';
 import {
   builtinDiscoveryMode,
+  discoverBuiltinModels,
   BUILTIN_DISCOVERY_PLATFORMS,
   autoRegistrable,
   builtinDiscoveryEligibility,
@@ -11,6 +12,7 @@ import {
   runBuiltinModelDiscovery,
   triggerBuiltinModelDiscovery,
 } from '../../services/builtin-model-discovery.js';
+import { OpenAICompatProvider } from '../../providers/openai-compat.js';
 import { applyCatalog } from '../../services/catalog-sync.js';
 import { recordCatalogModelTombstone, isCatalogManagedModel } from '../../services/model-state.js';
 
@@ -173,7 +175,7 @@ describe('built-in model discovery (#1348)', () => {
   });
 
   describe('automatic filtering', () => {
-    it('registers chat models only and skips models the upstream prices as paid', () => {
+    it('only registers explicitly free chat models when no free patterns are configured', () => {
       const { accepted, nonChat, paid } = autoRegistrable([
         { id: 'chat-a', ownedBy: null },
         { id: 'text-embedding-3', ownedBy: null, kind: 'embedding' },
@@ -181,9 +183,9 @@ describe('built-in model discovery (#1348)', () => {
         { id: 'paid-chat', ownedBy: null, priceNote: '$1/M in $2/M out', isFree: false },
         { id: 'free-chat', ownedBy: null, priceNote: 'free', isFree: true },
       ]);
-      expect(accepted.map(m => m.id)).toEqual(['chat-a', 'free-chat']);
+      expect(accepted.map(m => m.id)).toEqual(['free-chat']);
       expect(nonChat).toBe(2);
-      expect(paid).toBe(1);
+      expect(paid).toBe(2);
     });
 
     it('applies CUSTOM_MODEL_SYNC_FREE_PATTERNS when set', () => {
@@ -194,9 +196,39 @@ describe('built-in model discovery (#1348)', () => {
   });
 
   describe('runBuiltinModelDiscovery', () => {
+    it('discovers models anonymously for a keyless provider without Authorization', async () => {
+      const mock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        expect(new Headers(init?.headers).has('authorization')).toBe(false);
+        return new Response(
+          JSON.stringify({
+            object: 'list',
+            data: [{ id: 'free-chat', pricing: { prompt: '0', completion: '0' } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      });
+      globalThis.fetch = mock as any;
+
+      const provider = new OpenAICompatProvider({
+        platform: 'longcat',
+        name: 'Keyless discovery test',
+        baseUrl: 'https://keyless-discovery.invalid/v1',
+        keyless: true,
+      });
+
+      const discovered = await discoverBuiltinModels(provider);
+
+      expect(mock).toHaveBeenCalledOnce();
+      expect(discovered.map(model => model.id)).toEqual(['free-chat']);
+    });
+
     it('fetches the registered base URL with the stored key and registers new chat models', async () => {
       addKey('siliconflow', 'sk-silicon');
-      const mock = stubModels(['deepseek-ai/DeepSeek-V3', 'BAAI/bge-m3-embedding', 'Qwen/Qwen3-8B']);
+      const mock = stubModels([
+        { id: 'deepseek-ai/DeepSeek-V3', pricing: { prompt: '0', completion: '0' } },
+        { id: 'BAAI/bge-m3-embedding', pricing: { prompt: '0', completion: '0' } },
+        { id: 'Qwen/Qwen3-8B', pricing: { prompt: '0', completion: '0' } },
+      ]);
 
       const result = await runBuiltinModelDiscovery(getDb());
 
@@ -235,7 +267,9 @@ describe('built-in model discovery (#1348)', () => {
 
     it('the healthy-check trigger runs once for an empty platform and then stays quiet', async () => {
       addKey('longcat');
-      const mock = stubModels(['LongCat-Flash-Chat']);
+      const mock = stubModels([
+        { id: 'LongCat-Flash-Chat', pricing: { prompt: '0', completion: '0' } },
+      ]);
       await triggerBuiltinModelDiscovery(getDb(), 'longcat', 'healthy');
       expect(rows('longcat').map(r => r.model_id)).toEqual(['LongCat-Flash-Chat']);
       expect(triggerBuiltinModelDiscovery(getDb(), 'longcat', 'healthy')).toBeNull();

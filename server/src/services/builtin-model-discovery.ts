@@ -6,6 +6,7 @@ import type { Platform } from '@freellmapi/shared/types.js';
 import { getProvider } from '../providers/index.js';
 import { OpenAICompatProvider } from '../providers/openai-compat.js';
 import { decrypt } from '../lib/crypto.js';
+import { NO_KEY_SENTINEL } from '../lib/credential.js';
 import { decryptProxyUrl } from '../lib/key-proxy.js';
 import { withKeyProxy } from '../lib/proxy.js';
 import { discoverProviderModels, type DiscoveredModel } from './model-discovery.js';
@@ -132,11 +133,23 @@ interface KeyRow {
  *  proxy (#590), exactly as the health check reaches it. */
 export async function discoverBuiltinModels(
   provider: OpenAICompatProvider,
-  key: KeyRow,
+  key?: KeyRow,
   apiKeyOverride?: string,
 ): Promise<DiscoveredModel[]> {
-  const apiKey = apiKeyOverride?.trim() || decrypt(key.encrypted_key, key.iv, key.auth_tag);
-  return withKeyProxy(decryptProxyUrl(key), () => discoverProviderModels(provider, apiKey, provider.modelsUrl.replace(/\/models\/?$/, '')));
+  if (!key && !provider.keyless) {
+    throw new Error(`${provider.platform} requires a usable key for model discovery`);
+  }
+
+  const apiKey = key
+    ? (apiKeyOverride?.trim() || decrypt(key.encrypted_key, key.iv, key.auth_tag))
+    : NO_KEY_SENTINEL;
+  const discover = () => discoverProviderModels(
+    provider,
+    apiKey,
+    provider.modelsUrl.replace(/\/models\/?$/, ''),
+  );
+
+  return key ? withKeyProxy(decryptProxyUrl(key), discover) : discover();
 }
 
 /** Discovered model ids already present on this platform, in any provenance. */
@@ -247,8 +260,16 @@ export function autoRegistrable(models: DiscoveredModel[], platform?: string): {
   let paid = 0;
   for (const model of models) {
     if (model.kind !== undefined || specialistTask(model.id, platform) || isToolcallDecision(platform,model.id)) { nonChat += 1; continue; }
-    if (model.priceNote !== undefined && model.isFree !== true) { paid += 1; continue; }
-    if (freePatterns.length > 0 && !freePatterns.some(p => patternMatches(p, model.id))) { paid += 1; continue; }
+    // Unknown pricing is not sufficient evidence for automatic free registration.
+    // An explicit paid signal always wins, even if the ID matches a free pattern.
+    if (model.isFree === false || (model.priceNote !== undefined && model.isFree !== true)) {
+      paid += 1;
+      continue;
+    }
+    if (model.isFree !== true && !freePatterns.some(p => patternMatches(p, model.id))) {
+      paid += 1;
+      continue;
+    }
     accepted.push(model);
   }
   return { accepted, nonChat, paid };
@@ -289,10 +310,10 @@ export async function runBuiltinModelDiscovery(db: Db, only?: string): Promise<B
     const eligibility = builtinDiscoveryEligibility(db, platform);
     if (!eligibility.eligible || !eligibility.provider) continue;
     const keys = usableKeys(db, platform);
-    if (keys.length === 0) continue;
+    if (keys.length === 0 && !eligibility.provider.keyless) continue;
     result.platforms += 1;
     try {
-      const discovered = await discoverBuiltinModels(eligibility.provider, keys[0]!);
+      const discovered = await discoverBuiltinModels(eligibility.provider, keys[0]);
       // Re-check after the network round-trip: a catalog sync may have landed
       // in between, and the catalog always wins.
       if (!isBuiltinDiscoveryEligible(db, platform)) continue;
@@ -365,5 +386,6 @@ export function resetBuiltinDiscoveryThrottle(): void {
 export function startBuiltinModelDiscovery(db: Db, scheduler: Scheduler): (() => void) | null {
   const intervalMs = customModelSyncIntervalMs();
   if (intervalMs <= 0 || builtinDiscoveryMode() !== 'auto') return null;
+  void runBuiltinModelDiscovery(db);
   return scheduler.every(intervalMs, () => { void runBuiltinModelDiscovery(db); }, { name: 'builtin-model-discovery' });
 }
