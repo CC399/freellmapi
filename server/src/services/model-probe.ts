@@ -19,10 +19,10 @@
 //     a question, never a verdict (same principle as probeKeyValidity);
 //   - use the fallback/healing machinery: the probe measures the model as-is,
 //     not the pipeline, so a probe never retries and never repairs;
-//   - thundering-herd a provider after a restart: first-sighting staggering
-//     plus a small per-pass budget keep probe traffic bounded.
+//   - overload providers after a restart: one bounded startup pass, at most
+//     one model per provider and three probes total keep traffic bounded.
 //
-// Cadence: one pass every 30 minutes, at most MODEL_PROBE_MAX_PER_PASS probes
+// Cadence: one pass every 6 hours, at most MODEL_PROBE_MAX_PER_PASS probes
 // per pass (default 3). OFF by default: probes spend the user's free-tier
 // quota and nothing consumes the labels yet, so the scheduled job only runs
 // with MODEL_PROBE_ENABLED=1. POST /api/health/probe-models always runs a pass.
@@ -41,10 +41,10 @@ import { inferQuotaPoolKey } from './provider-quota.js';
 import { parseModelScope, scopeAllows } from '../lib/model-scope.js';
 import { customEndpointKeyIds } from './custom-endpoint.js';
 
-// One pass every 30 minutes. Probes are quota-costing real requests; the point
+// One pass every 6 hours. Probes are quota-costing real requests; the point
 // is freshness on the scale of "an operator glances at the dashboard", not
 // second-level liveness (the cooldown/health machinery owns that).
-export const MODEL_PROBE_INTERVAL_MS = 30 * 60 * 1000;
+export const MODEL_PROBE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 // Stale rows are re-probed after this long; fresher evidence is trusted and
 // the model is skipped. Well above the pass cadence so a skipped model is not
@@ -58,6 +58,8 @@ export const MODEL_PROBE_STALE_MS = 6 * 60 * 60 * 1000;
 export const RECENT_SERVE_SKIP_MS = 60 * 60 * 1000;
 
 const DEFAULT_MAX_PROBES_PER_PASS = 3;
+const MAX_PROBES_PER_PASS = 3;
+const PROBE_PLATFORMS = new Set(['google', 'groq', 'openrouter']);
 
 // Ceiling for one probe request, mirroring health's transport posture. A probe
 // that takes longer than this is treated as an error (inconclusive), not as
@@ -74,7 +76,7 @@ function getMaxProbesPerPass(): number {
   const raw = process.env.MODEL_PROBE_MAX_PER_PASS;
   if (raw !== undefined && raw.trim() !== '') {
     const n = Number(raw);
-    if (Number.isInteger(n) && n > 0) return n;
+    if (Number.isInteger(n) && n > 0) return Math.min(n, MAX_PROBES_PER_PASS);
   }
   return DEFAULT_MAX_PROBES_PER_PASS;
 }
@@ -122,18 +124,20 @@ export function selectProbeCandidates(db: Db, limit: number, now = Date.now()): 
      LEFT JOIN model_probe_status p
             ON p.platform = m.platform AND p.model_id = m.model_id
            AND p.endpoint_scope = m.endpoint_scope AND p.key_id = k.id
-     WHERE m.enabled = 1
+     WHERE m.enabled = 1 AND m.platform IN ('google', 'groq', 'openrouter')
      ORDER BY (p.last_probed_at IS NULL) DESC, p.last_probed_at ASC, m.id ASC, k.id ASC
      LIMIT ?
-  `).all(limit * 8) as Array<{
+  `).all(Math.max(limit * 24, 72)) as Array<{
     modelDbId: number; platform: string; modelId: string; endpointScope: string;
     modelKeyId: number | null; modelScopeJson: string | null;
     keyId: number; lastProbedAt: string;
   }>;
 
   const out: ProbeCandidateRow[] = [];
+  const selectedPlatforms = new Set<string>();
   for (const row of rows) {
-    if (out.length >= limit) break;
+    if (out.length >= Math.min(limit, MAX_PROBES_PER_PASS)) break;
+    if (selectedPlatforms.has(row.platform)) continue;
 
     // Match router eligibility: custom models stay inside their endpoint's
     // key pool, and every key must explicitly allow the model ID.
@@ -147,6 +151,7 @@ export function selectProbeCandidates(db: Db, limit: number, now = Date.now()): 
       if (Number.isFinite(seen) && now - seen < MODEL_PROBE_STALE_MS) continue;
     }
     out.push(row);
+    selectedPlatforms.add(row.platform);
   }
   return out;
 }
@@ -205,8 +210,9 @@ export async function probeModel(candidate: ProbeCandidate, deps: ModelProbeRequ
     return { status: 'working', latencyMs: Date.now() - started };
   } catch (err: any) {
     const message = sanitizeProviderErrorMessage(err?.message ?? err);
+    const rateLimited = /(?:\b429\b|too many requests|rate.?limit)/i.test(message);
     const transport = /(?:fetch failed|network|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|certificate|TLS|timeout)/i.test(message);
-    if (transport || err?.name === 'AbortError') return { status: 'error', error: message };
+    if (rateLimited || transport || err?.name === 'AbortError') return { status: 'error', error: message };
     return { status: 'unavailable', error: message };
   }
 }
@@ -215,25 +221,36 @@ export async function probeModel(candidate: ProbeCandidate, deps: ModelProbeRequ
 
 export function recordProbeResult(db: Db, candidate: ProbeCandidate, outcome: ProbeOutcome, probedAt = new Date()): void {
   if (outcome.status === 'error') {
-    // Inconclusive: do not overwrite the last real verdict, but keep the
-    // diagnostic and refresh the timestamp so pacing/backoff can see it.
+    // Inconclusive: preserve the last verdict, but retain the diagnostic.
+    // If this is the first probe, create an unknown row rather than inventing
+    // an availability verdict.
     db.prepare(`
-      UPDATE model_probe_status SET last_error = ?, last_probed_at = datetime('now')
-       WHERE platform = ? AND model_id = ? AND endpoint_scope = ? AND key_id = ?
-    `).run(outcome.error ?? 'probe error', candidate.platform, candidate.modelId, candidate.endpointScope, candidate.keyId);
+      INSERT INTO model_probe_status
+        (platform, model_id, endpoint_scope, key_id, status, last_probed_at, last_error, latency_ms)
+      VALUES (?, ?, ?, ?, 'unknown', ?, ?, NULL)
+      ON CONFLICT(platform, model_id, endpoint_scope, key_id) DO UPDATE SET
+        last_probed_at = excluded.last_probed_at,
+        last_error = excluded.last_error
+    `).run(
+      candidate.platform, candidate.modelId, candidate.endpointScope,
+      candidate.keyId, probedAt.toISOString(), outcome.error ?? 'probe error',
+    );
     return;
   }
+
   db.prepare(`
-    INSERT INTO model_probe_status (platform, model_id, endpoint_scope, key_id, status, last_probed_at, last_error, latency_ms)
-    VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+    INSERT INTO model_probe_status
+      (platform, model_id, endpoint_scope, key_id, status, last_probed_at, last_error, latency_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(platform, model_id, endpoint_scope, key_id) DO UPDATE SET
       status = excluded.status,
       last_probed_at = excluded.last_probed_at,
-      last_error = NULL,
+      last_error = excluded.last_error,
       latency_ms = excluded.latency_ms
   `).run(
     candidate.platform, candidate.modelId, candidate.endpointScope, candidate.keyId,
-    outcome.status, probedAt.toISOString(), outcome.latencyMs ?? null,
+    outcome.status, probedAt.toISOString(),
+    outcome.error ?? null, outcome.latencyMs ?? null,
   );
 }
 
@@ -245,17 +262,13 @@ export function recordProbeResult(db: Db, candidate: ProbeCandidate, outcome: Pr
 const PROBE_BACKOFF_BASE_MS = 30 * 60 * 1000;
 const PROBE_BACKOFF_MAX_MS = 6 * 60 * 60 * 1000;
 
-// Stagger window for a candidate's FIRST probe after boot, so a restart with a
-// large catalog does not fire every probe at once (mirrors cooldown-probe).
-const FIRST_PROBE_STAGGER_MS = 60 * 1000;
-
 interface CandidateProbeState {
   failures: number;
   nextProbeAtMs: number;
 }
 
 // keyId -> pacing, in-memory only (same as cooldown-probe: restart forgetting
-// backoff is fine because first-sighting staggering re-spaces probes anyway).
+// backoff is acceptable because the startup pass is strictly bounded).
 const probeState = new Map<string, CandidateProbeState>();
 
 function stateKey(candidate: ProbeCandidate): string {
@@ -274,7 +287,7 @@ export interface ProbePassOptions extends ModelProbeRequestDeps {
 export async function runModelProbePass(opts: ProbePassOptions = {}): Promise<ProbePassResult> {
   const now = opts.now ?? Date.now();
   const jitter = opts.jitter ?? Math.random;
-  const maxProbes = opts.maxProbes ?? getMaxProbesPerPass();
+  const maxProbes = Math.min(MAX_PROBES_PER_PASS, opts.maxProbes ?? getMaxProbesPerPass());
   const select = opts.select ?? ((limit: number, at: number) => selectProbeCandidates(getDb(), limit, at));
 
   const candidates = select(maxProbes, now);
@@ -284,11 +297,11 @@ export async function runModelProbePass(opts: ProbePassOptions = {}): Promise<Pr
   for (const candidate of candidates) {
     if (probed.length >= maxProbes) break;
     const key = stateKey(candidate);
-    const state = probeState.get(key);
+    let state = probeState.get(key);
     if (!state) {
-      // First sighting after boot: schedule, don't probe (restart stagger).
-      probeState.set(key, { failures: 0, nextProbeAtMs: now + Math.floor(jitter() * FIRST_PROBE_STAGGER_MS) });
-      continue;
+      // First sighting probes immediately; the pass limit bounds startup traffic.
+      state = { failures: 0, nextProbeAtMs: now };
+      probeState.set(key, state);
     }
     if (now < state.nextProbeAtMs) continue;
 
@@ -296,23 +309,23 @@ export async function runModelProbePass(opts: ProbePassOptions = {}): Promise<Pr
     const outcome = await probeModel(candidate, opts);
     outcomes.push({ ...candidate, outcome });
 
-    if (outcome.status === 'unavailable') {
+    if (outcome.status === 'unavailable' || outcome.status === 'error') {
       state.failures++;
       const backoff = Math.min(PROBE_BACKOFF_BASE_MS * 2 ** (state.failures - 1), PROBE_BACKOFF_MAX_MS);
       state.nextProbeAtMs = now + backoff;
+      const inconclusive = outcome.status === 'error';
       providerLog(
         'warn',
-        `[ModelProbe] ${candidate.platform}/${candidate.modelId} (key ${candidate.keyId}) unavailable: ${outcome.error ?? 'unknown error'}`,
-        { provider: candidate.platform, event: 'model_probe_unavailable' },
+        `[ModelProbe] ${candidate.platform}/${candidate.modelId} (key ${candidate.keyId}) ${inconclusive ? 'inconclusive' : 'unavailable'}: ${outcome.error ?? 'unknown error'}`,
+        { provider: candidate.platform, event: inconclusive ? 'model_probe_error' : 'model_probe_unavailable' },
       );
     } else {
-      // A model that answered is healthy, so its pacing resets: re-probing a
-      // working model harder would only burn the free quota the probe exists
-      // to conserve.
-      probeState.delete(key);
+      // A model that answered is healthy; defer the next probe for six hours.
+      state.failures = 0;
+      state.nextProbeAtMs = now + MODEL_PROBE_STALE_MS;
       providerLog(
         'info',
-        `[ModelProbe] ${candidate.platform}/${candidate.modelId} (key ${candidate.keyId}) → ${outcome.status}` +
+        `[ModelProbe] ${candidate.platform}/${candidate.modelId} (key ${candidate.keyId}) → working` +
         (outcome.latencyMs != null ? ` in ${outcome.latencyMs}ms` : ''),
         { provider: candidate.platform, event: 'model_probe_ok' },
       );
@@ -340,6 +353,8 @@ export function startModelProbe(scheduler: Scheduler): void {
   if (cancelProbeJob) return;
   if (process.env.MODEL_PROBE_ENABLED !== '1') return;
   console.log(`[ModelProbe] starting proactive model probes (every ${MODEL_PROBE_INTERVAL_MS / 60_000}m, max ${getMaxProbesPerPass()}/pass)`);
+  // One bounded pass at startup; later passes follow the 6h cadence.
+  void runGuardedPass().catch(err => console.error('[ModelProbe] initial pass failed:', err));
   cancelProbeJob = scheduler.every(
     MODEL_PROBE_INTERVAL_MS,
     async () => {
